@@ -15,9 +15,9 @@ on:
         required: false
         default: '0'
       concurrency:
-        description: '并发数（建议 8–16，过高易触发目标站 429 限流）'
+        description: '并发数（建议 16–32）'
         required: false
-        default: '16'
+        default: '32'
       timeout:
         description: '单节点检测超时（秒）'
         required: false
@@ -60,12 +60,12 @@ jobs:
             echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
             exit 1
           fi
-          echo "检测域名已配置（具体值由 GitHub 自动打码；带 https://、/check 或尾斜杠也能被程序归一化）"
+          echo "检测域名已配置：${DOMAIN}"
 
       - name: Run pipeline
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '16' }}
+          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
+          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '32' }}
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0'
