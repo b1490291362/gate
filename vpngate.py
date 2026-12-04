@@ -166,13 +166,10 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 def normalize_worker_base(raw: str) -> str:
     """把 CHECK_WORKER / DOMAIN 归一化成以 `sstp=vpn:vpn@` 结尾的检测地址前缀。
 
-    容错处理（Secret 怎么填都能救回来）：
-      - 只填 host：abc.workers.dev
-      - 带协议：https://abc.workers.dev（工作流已拼过一层时会出现双协议，也能处理）
-      - 带路径：abc.workers.dev/check、abc.workers.dev/check/
-      - 尾斜杠、重复斜杠：abc.workers.dev/、abc.workers.dev//check
-      - 前后/中间误带空格或换行
-    归一化结果统一为 https://<host>/check?sstp=vpn:vpn@
+    允许的写法：
+      - https://abc.workers.dev/check?sstp=vpn:vpn@
+      - abc.workers.dev                （自动补 https:// 与 /check?sstp=vpn:vpn@）
+      - https://abc.workers.dev/check  （自动补查询串）
     """
     value = (raw or "").strip()
     if not value:
@@ -187,65 +184,32 @@ def normalize_worker_base(raw: str) -> str:
             "检测地址仍是占位符。请在仓库 Settings → Secrets and variables → Actions "
             "添加 Secret `DOMAIN`（只填 host，例如 abc.workers.dev），工作流会自动拼出检测地址。"
         )
-    # Secret 里误带的空格/换行全部去掉
-    value = re.sub(r"\s+", "", value)
-    value = value.split("#", 1)[0]
-    # 反复剥离协议前缀：兼容 DOMAIN 带 https:// 而工作流又拼了一层 https:// 的双协议
-    scheme = "https"
-    while True:
-        match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://", value)
-        if not match:
-            break
-        if match.group(1).lower() in ("http", "https"):
-            scheme = match.group(1).lower()
-        value = value[match.end():]
-    hostpart, sep, rest = value.partition("/")
-    if "@" in hostpart:
-        hostpart = hostpart.rsplit("@", 1)[1]
-    hostpart = hostpart.rstrip(".")
-    if not re.fullmatch(r"[A-Za-z0-9.-]+(?::\d{1,5})?", hostpart or ""):
-        # 不回显原值，避免 Secret 内容进日志
-        raise ConfigError(
-            "检测 Worker 地址的主机名格式不对。Secret `DOMAIN` 请只填 host，"
-            "例如 abc.workers.dev（不要带路径；带 https:// 或尾斜杠本程序也能处理，"
-            "但主机名本身必须是合法域名）。"
-        )
-    path_query = ("/" + rest) if sep else ""
-    path, _, query = path_query.partition("?")
-    # 路径归一化：合并重复斜杠、折叠 /check/check、确保以 /check 结尾
-    segments = [seg for seg in path.split("/") if seg]
-    while len(segments) >= 2 and segments[-1] == "check" and segments[-2] == "check":
-        segments.pop()
-    if not segments or segments[-1] != "check":
-        segments.append("check")
-    path = "/" + "/".join(segments)
-    # 查询串归一化：保留非 sstp 参数；sstp 统一成 <账号:密码>@，主机部分由 check_one 追加
-    params: list[str] = []
-    auth = "vpn:vpn"
-    for item in query.split("&"):
-        if not item:
-            continue
-        if item.startswith("sstp="):
-            decoded = unquote(item[len("sstp="):])
-            if "@" in decoded:
-                auth = decoded.split("@", 1)[0] or auth
-            elif decoded:
-                auth = decoded
-        else:
-            params.append(item)
-    if ":" not in auth:
-        auth = "vpn:vpn"
-    params.append(f"sstp={auth}@")
-    return f"{scheme}://{hostpart}{path}?{'&'.join(params)}"
+    # 地址语法容错：工作流会拼 https:// 前缀，DOMAIN 若自带协议会拼成双协议，
+    # 这里把重复协议折叠成一个，并把路径里的连续斜杠压成一个。
+    value = re.sub(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://)+", "https://", value)
+    if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+        value = "https://" + value
+    parts = urlsplit(value)
+    if not parts.netloc:
+        raise ConfigError(f"无法解析检测 Worker 地址：{value!r}")
 
+    path = re.sub(r"/+", "/", parts.path).rstrip("/")
+    if not path.endswith("/check"):
+        path = path + "/check"
 
-def _mask_worker_host(text: str, worker_base: str) -> str:
-    """把日志文本里的检测 Worker 主机名打码，避免 Secret 值以变形形式进日志。"""
-    out = str(text)
-    host = urlsplit(worker_base).netloc
-    if host:
-        out = out.replace(host, "***")
-    return re.sub(r"\s+", " ", out).strip()[:240]
+    query = parts.query
+    if "sstp=" not in query:
+        query = (query + "&" if query else "") + "sstp=vpn:vpn@"
+    else:
+        params = [item for item in query.split("&") if item]
+        for i, item in enumerate(params):
+            if item.startswith("sstp="):
+                target = unquote(item[len("sstp="):])
+                if "@" not in target:
+                    target = (target or "vpn:vpn") + "@"
+                params[i] = "sstp=" + target
+        query = "&".join(params)
+    return f"{parts.scheme}://{parts.netloc}{path}?{query}"
 
 
 def normalize_endpoint(raw: str) -> str | None:
@@ -334,8 +298,9 @@ class Config:
     def load(cls) -> "Config":
         raw_worker = os.environ.get("CHECK_WORKER", "").strip()
         if not raw_worker:
-            # 直接把 DOMAIN 交给归一化：只填 host、带协议、带 /check、尾斜杠都能处理
-            raw_worker = os.environ.get("DOMAIN", "").strip()
+            domain = os.environ.get("DOMAIN", "").strip()
+            if domain:
+                raw_worker = f"https://{domain}/check?sstp=vpn:vpn@"
         worker_base = normalize_worker_base(raw_worker)
 
         static_raw = os.environ.get("HOSTS_ENTRY", "").strip()
@@ -349,7 +314,7 @@ class Config:
             vpngate_api=os.environ.get("VPNGATE_API", DEFAULT_VPNGATE_API),
             vpngate_mirror=os.environ.get("VPNGATE_MIRROR", DEFAULT_VPNGATE_MIRROR),
             worker_base=worker_base,
-            concurrency=_env_int("CHECK_CONCURRENCY", 16, minimum=1),
+            concurrency=_env_int("CHECK_CONCURRENCY", 32, minimum=1),
             check_timeout=_env_float("CHECK_TIMEOUT", 25.0, minimum=1.0),
             deadline_s=_env_float("CHECK_DEADLINE", 1200.0, minimum=30.0),
             http_timeout=_env_float("HTTP_TIMEOUT", 60.0, minimum=5.0),
@@ -639,68 +604,6 @@ def classify_network(org: str | None, is_datacenter: bool | None) -> str:
 # ---------------------------------------------------------------------------
 # 检测
 # ---------------------------------------------------------------------------
-def _worker_sstp_url(worker_base: str, authority: str) -> str:
-    """拼检测 URL：sstp 参数值整体 URL 编码（账号:密码@主机:端口）。"""
-    if "sstp=" in worker_base:
-        head, _, tail = worker_base.partition("sstp=")
-        auth = tail.split("&", 1)[0].rstrip("@") or "vpn:vpn"
-        if "@" in auth:
-            auth = auth.split("@", 1)[0] or "vpn:vpn"
-        prefix = head + "sstp="
-    else:
-        auth = "vpn:vpn"
-        prefix = worker_base + ("&sstp=" if "?" in worker_base else "?sstp=")
-    return prefix + quote(f"{auth}@{authority}", safe="")
-
-
-def preflight_worker(session: requests.Session, cfg: Config) -> None:
-    """正式检测前先打一发预检，区分“入口坏了”和“节点不通”。
-
-    用 www.iplocate.io:443 作 SSTP 目标：它不是 SSTP 服务器，
-    正常预期是 HTTP 200 + JSON 且 success=False。只要拿到 JSON，
-    就证明域名、路径、Worker 路由都通；拿不到 JSON 直接停，
-    不再让几十个节点一起记成看不懂的 Worker 异常。
-    """
-    url = _worker_sstp_url(cfg.worker_base, "www.iplocate.io:443")
-    last = ""
-    for attempt in (1, 2):
-        try:
-            response = session.get(url, timeout=min(cfg.check_timeout, 20.0))
-            if response.status_code == 200:
-                try:
-                    payload = response.json()
-                except Exception:
-                    last = (
-                        "HTTP 200 但返回非 JSON"
-                        f"（Content-Type: {response.headers.get('Content-Type', '?')}），"
-                        "多半是地址打到了检测页首页或别的服务"
-                    )
-                else:
-                    log(
-                        "WORKER-PREFLIGHT",
-                        f"检测入口正常：HTTP 200 JSON（预检 success={payload.get('success')}，"
-                        "预检目标不是 SSTP 服务器，False 属正常）",
-                    )
-                    return
-            else:
-                last = (
-                    f"HTTP {response.status_code}，响应片段: "
-                    f"{_mask_worker_host(response.text, cfg.worker_base)}"
-                )
-        except Exception as exc:  # noqa: BLE001
-            last = f"{type(exc).__name__}: {_mask_worker_host(str(exc), cfg.worker_base)}"
-        if attempt == 1:
-            log("WORKER-PREFLIGHT", f"预检未通过（{last}），15 秒后重试一次")
-            time.sleep(15)
-    die(
-        "WORKER-PREFLIGHT",
-        f"检测 Worker 入口预检失败：{last}。"
-        "请检查 Secret DOMAIN 是否填对（只填 host，例如 checksocks5.xxx.workers.dev）、"
-        "检测 Worker 是否已部署且 workers.dev 路由开启。"
-        "本次未提交节点检测，不发布（保留上一次产物）。",
-    )
-
-
 def check_one(
     node: Node,
     session: requests.Session,
@@ -723,65 +626,23 @@ def check_one(
             "residential": "unknown",
         }
     )
-    url = _worker_sstp_url(worker_base, f"{node.host}:{node.port}")
-    # 目标站 429（iplocate 限流）或 Worker 侧 429/5xx 时退避重试，最多 3 次尝试
-    backoffs = (2.0, 5.0)
-    for attempt in range(3):
-        try:
-            response = session.get(url, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
-            result["error"] = f"{type(exc).__name__}: {_mask_worker_host(str(exc), worker_base)}"
-            result["worker_error"] = True
-            result["_worker_diag"] = {
-                "status": None,
-                "exc": type(exc).__name__,
-                "content_type": "-",
-                "body": _mask_worker_host(str(exc), worker_base),
-            }
-            return result
-
+    url = worker_base + quote(f"{node.host}:{node.port}", safe="")
+    try:
+        response = session.get(url, timeout=timeout)
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
             result["worker_error"] = True
-            result["_worker_diag"] = {
-                "status": response.status_code,
-                "exc": "HTTPError",
-                "content_type": response.headers.get("Content-Type", "?"),
-                "body": _mask_worker_host(response.text, worker_base),
-            }
-            if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                time.sleep(backoffs[attempt])
-                continue
             return result
 
-        try:
-            payload = response.json()
-        except Exception as exc:  # noqa: BLE001
-            result["error"] = f"HTTP 200 但返回非 JSON（{type(exc).__name__}）"
-            result["worker_error"] = True
-            result["_worker_diag"] = {
-                "status": 200,
-                "exc": type(exc).__name__,
-                "content_type": response.headers.get("Content-Type", "?"),
-                "body": _mask_worker_host(response.text, worker_base),
-            }
-            return result
-
+        payload = response.json()
         success = bool(payload.get("success"))
-        error_text = None if success else (
-            payload.get("error") or payload.get("message") or "check failed"
-        )
-        # 节点已连通但目标站限流（429）：退避后重试，不直接判节点死
-        if not success and error_text and "429" in str(error_text) and attempt < 2:
-            time.sleep(backoffs[attempt])
-            continue
-
         result["success"] = success
         result["status"] = "success" if success else "failed"
         result["latency_ms"] = payload.get("responseTime")
         result["colo"] = payload.get("colo")
-        result["error"] = error_text
-        result["worker_error"] = False
+        result["error"] = None if success else (
+            payload.get("error") or payload.get("message") or "check failed"
+        )
 
         exit_info = payload.get("exit") or {}
         if success and exit_info:
@@ -801,7 +662,10 @@ def check_one(
         elif success:
             result["residential"] = "unknown"
         return result
-    return result
+    except Exception as exc:  # noqa: BLE001 - 单节点失败不影响整体
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["worker_error"] = True
+        return result
 
 
 def check_all(
@@ -819,20 +683,9 @@ def check_all(
         }
         pending = set(futures)
         try:
-            diag_printed = 0
             for future in as_completed(pending, timeout=max(0.1, deadline - time.monotonic())):
                 pending.discard(future)
-                item = future.result()
-                diag = item.pop("_worker_diag", None)
-                if diag and diag_printed < 3:
-                    diag_printed += 1
-                    log(
-                        "WORKER-DIAG",
-                        f"Worker 异常样本 {diag_printed}/3 节点 {item.get('host')}:{item.get('port')} "
-                        f"状态码={diag.get('status')} 异常={diag.get('exc')} "
-                        f"Content-Type={diag.get('content_type')} 响应片段={diag.get('body')}",
-                    )
-                results.append(item)
+                results.append(future.result())
         except TimeoutError:
             log("CLOUDFLARE WORKER", f"整体检测超时（{cfg.deadline_s:.0f}s），未完成的节点按失败处理")
 
@@ -842,9 +695,7 @@ def check_all(
         if future.done() and not future.cancelled():
             # 截止瞬间刚好完成的请求，结果依然有效，不要丢掉
             try:
-                done_item = future.result()
-                done_item.pop("_worker_diag", None)
-                results.append(done_item)
+                results.append(future.result())
                 continue
             except Exception:  # noqa: BLE001
                 pass
@@ -1090,8 +941,6 @@ def main() -> None:
     log("CONFIG", f"检测地址: {cfg.worker_base.rsplit('?', 1)[0]}?sstp=***")
     log("CONFIG", f"并发 {cfg.concurrency}, 单节点超时 {cfg.check_timeout}s, 整体截止 {cfg.deadline_s}s")
 
-    preflight_worker(session, cfg)
-
     rows, source = fetch_vpngate(cfg, session)
     raw_count = len(rows)
     if raw_count == 0:
@@ -1117,20 +966,10 @@ def main() -> None:
     failed = [r for r in results if not r.get("success")]
     worker_errors = [r for r in failed if r.get("worker_error")]
 
-    node_failed = [r for r in failed if not r.get("worker_error")]
-    log(
-        "CLOUDFLARE WORKER",
-        f"成功 {len(success)}, 节点失败 {len(node_failed)}（Worker 已返回 JSON 但节点不通/目标限流）, "
-        f"Worker 异常 {len(worker_errors)}（非 200/非 JSON/请求异常）, 用时 {elapsed:.1f}s",
-    )
+    log("CLOUDFLARE WORKER", f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, 用时 {elapsed:.1f}s")
 
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
-        die(
-            "CLOUDFLARE WORKER",
-            "检测 Worker 全部请求异常，本次不发布（保留上一次产物）。"
-            "请看上方 WORKER-DIAG 样本的状态码：403/404/500 多半是检测入口或 Cloudflare 侧问题，"
-            "连接/DNS 异常多半是 DOMAIN 填错；节点本身不通不会记成 Worker 异常。",
-        )
+        die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
 
     if unique_nodes and not success:
         die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
